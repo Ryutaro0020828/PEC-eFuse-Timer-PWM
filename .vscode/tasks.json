@@ -1,0 +1,10 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "PlatformIO Build",
+			"type": "shell",
+			"command": "C:\\Users\\0020828.pecjjp\\.platformio\\penv\\Scripts\\platformio.exe run"
+		}
+	]
+}
