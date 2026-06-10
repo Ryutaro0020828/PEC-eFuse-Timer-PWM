@@ -20,6 +20,250 @@ extern ADC_HandleTypeDef hadc;	   // ADC handler
 extern TIM_HandleTypeDef htim14;   // TIM14 for 100us
 extern TIM_HandleTypeDef htim16;   // TIM16 for PWM PA6
 
+// ============================================================================
+// NeoPixel (WS2812B) 制御用グローバル変数
+// ============================================================================
+typedef struct {
+    uint8_t r;
+    uint8_t g;
+    uint8_t b;
+} NeoPixelColor;
+
+// NeoPixelバッファ（フレームバッファ的な役割）
+static NeoPixelColor neo_pixel_buf[NEO_PIXEL_COUNT] = {0};
+
+// アニメーション用変数
+static unsigned long last_neo_anim_ms = 0;
+static int neo_flow_pos = 0;
+static bool neo_hazard_state = false;
+static unsigned long last_neo_hazard_ms = 0;
+
+// NeoPixel制御用モード
+typedef enum {
+    NEO_MODE_OFF,
+    NEO_MODE_LEFT,
+    NEO_MODE_RIGHT,
+    NEO_MODE_HAZARD,
+    NEO_MODE_DRL
+} NeoMode;
+
+static NeoMode neo_current_mode = NEO_MODE_OFF;
+
+// ============================================================================
+// NeoPixel低レベル制御関数（WS2812B通信）
+// ============================================================================
+
+// WS2812B通信用高速遅延（STM32F030F4: 48MHz用）
+// 1us = 48cycles（遅延精度が重要）
+static inline void neo_delay_cycles(uint32_t cycles)
+{
+    while (cycles--) {
+        __NOP();
+    }
+}
+
+// GPIO直接アクセス（高速化）
+// PA5のビット操作用定数
+#define NEO_PIN_SET()    (GPIOA->BSRR = (1 << 5))      // PA5セット
+#define NEO_PIN_RESET()  (GPIOA->BSRR = (1 << 21))     // PA5リセット（16+5）
+
+// 1ビット分のWS2812B通信（最適化版）
+static inline void neo_send_bit(uint8_t bit)
+{
+    if (bit) {
+        // 1bit: HIGH 約0.7us + LOW 約0.7us (総1.4us)
+        NEO_PIN_SET();
+        neo_delay_cycles(34);   // ~0.7us
+        NEO_PIN_RESET();
+        neo_delay_cycles(34);   // ~0.7us
+    } else {
+        // 0bit: HIGH 約0.35us + LOW 約1.05us (総1.4us)
+        NEO_PIN_SET();
+        neo_delay_cycles(17);   // ~0.35us
+        NEO_PIN_RESET();
+        neo_delay_cycles(51);   // ~1.05us
+    }
+}
+
+// 1バイト分のWS2812B通信（MSB first）
+static inline void neo_send_byte(uint8_t byte)
+{
+    for (int i = 7; i >= 0; i--) {
+        neo_send_bit((byte >> i) & 1);
+    }
+}
+
+// NeoPixelリセット（80us以上LOW保持）
+static inline void neo_reset(void)
+{
+    NEO_PIN_RESET();
+    neo_delay_cycles(3840);  // ~80us以上のLOW
+}
+
+// すべてのNeoPixelをバッファから送信
+static void neo_show(void)
+{
+    // クリティカルセクション（割り込み禁止）
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    
+    for (int i = 0; i < NEO_PIXEL_COUNT; i++) {
+        // RGB順序で送信
+        neo_send_byte(neo_pixel_buf[i].r);
+        neo_send_byte(neo_pixel_buf[i].g);
+        neo_send_byte(neo_pixel_buf[i].b);
+    }
+    
+    // 割り込み復帰
+    __set_PRIMASK(primask);
+    
+    // リセット信号送信
+    neo_reset();
+}
+
+// ============================================================================
+// NeoPixel高レベル制御関数
+// ============================================================================
+
+static void neo_clear_all(void)
+{
+    for (int i = 0; i < NEO_PIXEL_COUNT; i++) {
+        neo_pixel_buf[i].r = 0;
+        neo_pixel_buf[i].g = 0;
+        neo_pixel_buf[i].b = 0;
+    }
+}
+
+static void neo_set_pixel(int idx, uint8_t r, uint8_t g, uint8_t b)
+{
+    if (idx >= 0 && idx < NEO_PIXEL_COUNT) {
+        neo_pixel_buf[idx].r = r;
+        neo_pixel_buf[idx].g = g;
+        neo_pixel_buf[idx].b = b;
+    }
+}
+
+// 左側フロー表示（ウインカー左）
+static void neo_flow_left(void)
+{
+    neo_clear_all();
+    
+    // 左側のみ点灯：START～ (START + flow_pos)
+    for (int i = 0; i <= neo_flow_pos && i <= (NEO_PIXEL_LEFT_END - NEO_PIXEL_LEFT_START); i++) {
+        int idx = NEO_PIXEL_LEFT_START + i;
+        neo_set_pixel(idx, 255, 150, 0);  // オレンジ
+    }
+}
+
+// 右側フロー表示（ウインカー右）
+static void neo_flow_right(void)
+{
+    neo_clear_all();
+    
+    // 右側のみ点灯：END～ (END - flow_pos)
+    for (int i = 0; i <= neo_flow_pos && i <= (NEO_PIXEL_RIGHT_END - NEO_PIXEL_RIGHT_START); i++) {
+        int idx = NEO_PIXEL_RIGHT_END - i;
+        neo_set_pixel(idx, 255, 150, 0);  // オレンジ
+    }
+}
+
+// ハザード点滅表示
+static void neo_hazard_blink(void)
+{
+    unsigned long now_ms = HAL_GetTick();
+    
+    if (now_ms - last_neo_hazard_ms >= NEO_HAZARD_BLINK_MS) {
+        last_neo_hazard_ms = now_ms;
+        neo_hazard_state = !neo_hazard_state;
+    }
+    
+    neo_clear_all();
+    
+    if (neo_hazard_state) {
+        // 左側
+        for (int i = NEO_PIXEL_LEFT_START; i <= NEO_PIXEL_LEFT_END; i++) {
+            neo_set_pixel(i, 255, 0, 0);  // 赤
+        }
+        // 右側
+        for (int i = NEO_PIXEL_RIGHT_START; i <= NEO_PIXEL_RIGHT_END; i++) {
+            neo_set_pixel(i, 255, 0, 0);  // 赤
+        }
+    }
+}
+
+// DRL表示（常灯）- バッファのみ設定
+static void neo_set_drl_buf(void)
+{
+    neo_clear_all();
+    
+    for (int i = 0; i < NEO_PIXEL_COUNT; i++) {
+        neo_set_pixel(i, 150, 150, 150);  // 白（少し暗め）
+    }
+}
+
+// 初期化用DRL表示
+static void neo_set_drl(void)
+{
+    neo_set_drl_buf();
+    neo_show();
+}
+
+// ============================================================================
+// NeoPixel制御統合関数
+// ============================================================================
+
+static void neo_update_mode(bool sw1_on, bool sw2_on)
+{
+    // モード判定
+    if (sw1_on && sw2_on) {
+        neo_current_mode = NEO_MODE_HAZARD;
+    } else if (sw1_on && !sw2_on) {
+        neo_current_mode = NEO_MODE_LEFT;
+    } else if (!sw1_on && sw2_on) {
+        neo_current_mode = NEO_MODE_RIGHT;
+    } else {
+        neo_current_mode = NEO_MODE_DRL;
+    }
+}
+
+static void neo_update_display(void)
+{
+    unsigned long now_ms = HAL_GetTick();
+    
+    switch (neo_current_mode) {
+        case NEO_MODE_LEFT:
+            if (now_ms - last_neo_anim_ms >= NEO_ANIM_INTERVAL_MS) {
+                last_neo_anim_ms = now_ms;
+                neo_flow_pos++;
+                if (neo_flow_pos > 3) neo_flow_pos = 0;
+            }
+            neo_flow_left();
+            break;
+        
+        case NEO_MODE_RIGHT:
+            if (now_ms - last_neo_anim_ms >= NEO_ANIM_INTERVAL_MS) {
+                last_neo_anim_ms = now_ms;
+                neo_flow_pos++;
+                if (neo_flow_pos > 3) neo_flow_pos = 0;
+            }
+            neo_flow_right();
+            break;
+        
+        case NEO_MODE_HAZARD:
+            neo_hazard_blink();
+            break;
+        
+        case NEO_MODE_DRL:
+        case NEO_MODE_OFF:
+        default:
+            neo_set_drl_buf();  // バッファのみ設定
+            break;
+    }
+    
+    neo_show();  // 毎フレーム必ず実行
+}
+
+
 typedef enum { OVER_100A = 1, TON_TOFF, TJMAX } ShutdownReason;
 
 // ADCから読み取った値を格納する変数 (12bit値)
@@ -590,6 +834,29 @@ void app_setup() {
     apply_fet_1ch(false);
     // apply_fet_2ch(false);
 
+    // ============================================================================
+    // NeoPixel初期化
+    // ============================================================================
+    GPIO_InitTypeDef GPIO_InitStruct = {0};
+    
+    // NeoPixelピン設定
+    GPIO_InitStruct.Pin = GPIO_PIN_5;          // PA5
+    GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+    GPIO_InitStruct.Pull = GPIO_NOPULL;
+    GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_HIGH;
+    
+    // GPIOA クロック有効化（必須）
+    __HAL_RCC_GPIOA_CLK_ENABLE();
+    
+    HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
+    
+    // PA5を初期状態（LOW）にセット
+    NEO_PIN_RESET();
+    HAL_Delay(1);  // 安定化待ち
+    
+    // NeoPixル全クリア＆初期表示
+    neo_clear_all();
+    neo_set_drl();  // 起動時はDRL点灯
 
 	GPIO_PinState raw1 = HAL_GPIO_ReadPin(SW1_GPIO_Port, SW1_Pin);
 	SwState2_InitWithRaw(&sw1, (raw1 == GPIO_PIN_SET));
@@ -603,7 +870,6 @@ void app_setup() {
     // sw2_db.last_raw = sw2_db.stable = HAL_GPIO_ReadPin(SW2_GPIO_Port, SW2_Pin);
     // sw1_db.last_change_ms = now_ms;
     // sw2_db.last_change_ms = now_ms;
-
 
 }
 
@@ -629,6 +895,12 @@ void app_loop() {
     // 最小仕様：SW=ONならFET ON / SW=OFFならFET OFF（各ch独立）
 	// スイッチがONしていて、かつ、安全なときだけ（shutdownしていない）ONしてよいという意味のコード
 
+    // ============================================================================
+    // NeoPixel制御（スイッチ状態に基づき更新）
+    // ============================================================================
+    bool sw2_on = update_switch_state_ma(SW2_GPIO_Port, SW2_Pin, &sw2);
+    neo_update_mode(sw1_on, sw2_on);
+    neo_update_display();
 
 	bool fet_enable_1ch = (sw1_on && !shutdown_1ch);
 	fet_pwm_apply_1ch(fet_enable_1ch, 4800);

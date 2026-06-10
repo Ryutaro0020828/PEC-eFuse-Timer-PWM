@@ -98,6 +98,20 @@
 
 #define ADC_TIMEOUT 1  // ADCのタイムアウトは1msecとする
 // #define TIM3_PERIOD_USER (ADC_INTERVAL_US - 1)	// 499 --> 500us割り込み, 249 ->250us
+
+// ============================================================================
+// NeoPixel制御パラメータ
+// ============================================================================
+#define NEO_PIXEL_PIN GPIOA, GPIO_PIN_5  // PA5 NeoPixel (WS2812B) output
+#define NEO_PIXEL_COUNT 8                // LED数
+#define NEO_PIXEL_LEFT_START  0          // 左側LED開始インデックス
+#define NEO_PIXEL_LEFT_END    3          // 左側LED終了インデックス
+#define NEO_PIXEL_RIGHT_START 4          // 右側LED開始インデックス
+#define NEO_PIXEL_RIGHT_END   7          // 右側LED終了インデックス
+
+// NeoPixel アニメーション周期 (ms)
+#define NEO_ANIM_INTERVAL_MS  120        // フロー速度
+#define NEO_HAZARD_BLINK_MS   500        // ハザード点滅周期
 // #define UART_INTERVAL_COUNT (UART_INTERVAL_MS * 1000 / ADC_INTERVAL_US)
 #define HEARTBEAT_INTERVAL_COUNT (HEARTBEAT_INTERVAL_MS * 1000 / ADC_INTERVAL_US)
 
